@@ -1,0 +1,12 @@
+{
+    "id": "toml",
+    "version": "1.0.0",
+    "author": "tom",
+    "name": "TOML",
+    "dependencies": [],
+    "minCliVersion": "2.2.0",
+    "minPhpVersion": "8.1.0",
+    "operatingSystems": [],
+    "architectures": [],
+    "description": "Reads and writes TOML 1.0 files, using the internal/toml library"
+}
