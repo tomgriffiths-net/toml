@@ -61,10 +61,21 @@ final class ValueFactory
             \is_infinite($value) && $value > 0 => 'inf',
             \is_infinite($value) && $value < 0 => '-inf',
             \is_nan($value) => 'nan',
-            default => (string) $value,
+            // var_export gives the shortest form that reads back as the same float,
+            // a whole number also needs ".0" so it is read back as a float, not an integer
+            default => self::floatText($value),
         };
 
         return new FloatValue($value, $raw, $position);
+    }
+
+    private static function floatText(float $value): string
+    {
+        $text = \var_export($value, true);
+        if (\preg_match('/^-?\\d+$/', $text) === 1) {
+            $text .= '.0';
+        }
+        return $text;
     }
 
     private static function createBoolean(bool $value): BooleanValue

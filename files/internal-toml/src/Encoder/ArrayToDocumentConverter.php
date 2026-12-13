@@ -26,26 +26,28 @@ final class ArrayToDocumentConverter
         $nodes = [];
         $position = new Position(1, 1, 0);
 
-        // Flatten the data structure to handle nested tables
+        // Flatten the data structure to handle nested tables.
+        // Paths are kept as lists of key segments, so a key that contains a dot
+        // (such as "lobby.example.com") stays one key and is written quoted.
         $flatData = $this->flattenData($data);
 
         // Categorize flattened data into root entries, tables, and table arrays
         [$rootEntries, $tables, $tableArrays] = $this->categorizeData($flatData);
 
         // Root key-value pairs first
-        foreach ($rootEntries as $key => $value) {
-            $nodes[] = $this->createEntry($key, $value);
+        foreach ($rootEntries as [$path, $value]) {
+            $nodes[] = $this->createEntry($path, $value);
         }
 
         // Regular tables
-        foreach ($tables as $tableName => $tableData) {
-            $nodes[] = $this->createTable($tableName, $tableData);
+        foreach ($tables as [$path, $tableData]) {
+            $nodes[] = $this->createTable($path, $tableData);
         }
 
         // Table arrays
-        foreach ($tableArrays as $arrayName => $arrayItems) {
+        foreach ($tableArrays as [$path, $arrayItems]) {
             foreach ($arrayItems as $item) {
-                $nodes[] = $this->createTableArray($arrayName, $item);
+                $nodes[] = $this->createTableArray($path, $item);
             }
         }
 
@@ -53,17 +55,18 @@ final class ArrayToDocumentConverter
     }
 
     /**
-     * Flattens nested array structure into dotted keys.
+     * Flattens nested array structure into key paths.
      *
      * Example:
      * ['github' => ['token' => ['key' => 'val']]]
      * becomes:
-     * ['github.token' => ['key' => 'val']]
+     * [[['github', 'token'], ['key' => 'val']]]
      *
      * @param array<string, mixed> $data
-     * @return array<string, mixed>
+     * @param list<string> $prefix
+     * @return list<array{0: list<string>, 1: mixed}>
      */
-    private function flattenData(array $data, string $prefix = ''): array
+    private function flattenData(array $data, array $prefix = []): array
     {
         $result = [];
 
@@ -72,15 +75,9 @@ final class ArrayToDocumentConverter
                 throw new \InvalidArgumentException('TOML keys must be strings, got: ' . \get_debug_type($key));
             }
 
-            $fullKey = $prefix === '' ? $key : $prefix . '.' . $key;
+            $path = [...$prefix, $key];
 
-            if (!\is_array($value)) {
-                // Scalar value
-                $result[$fullKey] = $value;
-            } elseif ($this->isTableArray($value)) {
-                // Table array - keep as is
-                $result[$fullKey] = $value;
-            } elseif ($this->isAssociativeArray($value)) {
+            if (\is_array($value) && !$this->isTableArray($value) && $this->isAssociativeArray($value)) {
                 // Check if this table has only scalar/array values (leaf table)
                 // or if it has nested tables
                 $hasNestedTables = false;
@@ -93,18 +90,15 @@ final class ArrayToDocumentConverter
 
                 if ($hasNestedTables) {
                     // Recursively flatten nested tables
-                    $flattened = $this->flattenData($value, $fullKey);
-                    foreach ($flattened as $flatKey => $flatValue) {
-                        $result[$flatKey] = $flatValue;
+                    foreach ($this->flattenData($value, $path) as $flat) {
+                        $result[] = $flat;
                     }
-                } else {
-                    // Leaf table - keep as is
-                    $result[$fullKey] = $value;
+                    continue;
                 }
-            } else {
-                // Simple array (list of scalars)
-                $result[$fullKey] = $value;
             }
+
+            // Scalar, list, table array or leaf table - keep as is
+            $result[] = [$path, $value];
         }
 
         return $result;
@@ -113,8 +107,8 @@ final class ArrayToDocumentConverter
     /**
      * Categorizes data into root entries, tables, and table arrays.
      *
-     * @param array<string, mixed> $data
-     * @return array{0: array<string, mixed>, 1: array<string, array>, 2: array<string, list<array>>}
+     * @param list<array{0: list<string>, 1: mixed}> $data
+     * @return array{0: list<array{0: list<string>, 1: mixed}>, 1: list<array{0: list<string>, 1: array}>, 2: list<array{0: list<string>, 1: list<array>}>}
      */
     private function categorizeData(array $data): array
     {
@@ -122,32 +116,31 @@ final class ArrayToDocumentConverter
         $tables = [];
         $tableArrays = [];
 
-        foreach ($data as $key => $value) {
-            if (!\is_string($key)) {
-                throw new \InvalidArgumentException('TOML keys must be strings, got: ' . \get_debug_type($key));
-            }
-
+        foreach ($data as [$path, $value]) {
             if (!\is_array($value)) {
                 // Scalar value → root entry
-                $rootEntries[$key] = $value;
+                $rootEntries[] = [$path, $value];
             } elseif ($this->isTableArray($value)) {
                 // List of associative arrays → table array
-                $tableArrays[$key] = $value;
+                $tableArrays[] = [$path, $value];
             } elseif ($this->isAssociativeArray($value)) {
-                // Associative array → table (unless it should be inline)
-                $tables[$key] = $value;
+                // Associative array → table
+                $tables[] = [$path, $value];
             } else {
                 // Simple array → root entry with array value
-                $rootEntries[$key] = $value;
+                $rootEntries[] = [$path, $value];
             }
         }
 
         return [$rootEntries, $tables, $tableArrays];
     }
 
-    private function createEntry(string $key, mixed $value): Entry
+    /**
+     * @param list<string> $path
+     */
+    private function createEntry(array $path, mixed $value): Entry
     {
-        $keyNode = $this->createKey($key);
+        $keyNode = $this->createKey($path);
         $valueNode = ValueFactory::create($value);
         $position = new Position(0, 0, 0);
 
@@ -155,11 +148,12 @@ final class ArrayToDocumentConverter
     }
 
     /**
+     * @param list<string> $path
      * @param array<string, mixed> $data
      */
-    private function createTable(string $name, array $data): Table
+    private function createTable(array $path, array $data): Table
     {
-        $keyNode = $this->createKey($name);
+        $keyNode = $this->createKey($path);
         $entries = [];
         $position = new Position(0, 0, 0);
 
@@ -168,18 +162,19 @@ final class ArrayToDocumentConverter
             if (!\is_string($key)) {
                 throw new \InvalidArgumentException('TOML keys must be strings, got: ' . \get_debug_type($key));
             }
-            $entries[] = $this->createEntry($key, $value);
+            $entries[] = $this->createEntry([$key], $value);
         }
 
         return new Table($keyNode, $entries, null, $position);
     }
 
     /**
+     * @param list<string> $path
      * @param array<string, mixed> $data
      */
-    private function createTableArray(string $name, array $data): TableArray
+    private function createTableArray(array $path, array $data): TableArray
     {
-        $keyNode = $this->createKey($name);
+        $keyNode = $this->createKey($path);
         $entries = [];
         $position = new Position(0, 0, 0);
 
@@ -188,19 +183,18 @@ final class ArrayToDocumentConverter
                 throw new \InvalidArgumentException('TOML keys must be strings, got: ' . \get_debug_type($key));
             }
 
-            $entries[] = $this->createEntry($key, $value);
+            $entries[] = $this->createEntry([$key], $value);
         }
 
         return new TableArray($keyNode, $entries, null, $position);
     }
 
-    private function createKey(string $path): Key
+    /**
+     * @param list<string> $path Key segments, each one written quoted if it needs to be.
+     */
+    private function createKey(array $path): Key
     {
-        // Support dotted keys: "a.b.c" → ["a", "b", "c"]
-        $segments = \explode('.', $path);
-        $position = new Position(0, 0, 0);
-
-        return new Key($segments, $position);
+        return new Key($path, new Position(0, 0, 0));
     }
 
     /**
